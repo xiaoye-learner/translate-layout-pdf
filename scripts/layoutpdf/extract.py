@@ -102,6 +102,8 @@ def visual_lines(block):
         for group in reversed(groups):
             a, b = fitz.Rect(group["bbox"]), fitz.Rect(line["bbox"])
             overlap = max(0, min(a.y1, b.y1) - max(a.y0, b.y0))
+            if overlap / max(1, min(a.height, b.height)) <= .42:
+                continue
             def prose_baseline(item):
                 letters = [g for g in item["glyphs"] if g["text"].isalpha() and not MATH_FONT.search(g["font"])]
                 dominant = Counter(round(g["y"], 1) for g in letters).most_common(1)
@@ -110,7 +112,7 @@ def visual_lines(block):
                 return dominant[0][0] if dominant and dominant[0][1] >= 3 else None
             ab, bb = prose_baseline(group), prose_baseline(line)
             distinct_prose_lines = ab is not None and bb is not None and abs(ab - bb) > max(g["size"] for g in line["glyphs"]) * .45
-            if not distinct_prose_lines and overlap / max(1, min(a.height, b.height)) > .42:
+            if not distinct_prose_lines:
                 chosen = group
                 break
         if chosen is None:
@@ -216,13 +218,18 @@ def math_groups(line):
                 if abs(gs[j]["y"] - line["baseline"]) < line["size"] * .15:
                     break
                 j -= 1
+    def is_lowered_letter(g):
+        return (g["text"].isalpha() and g["size"] <= line["size"] * .82
+                and g["y"] - line["baseline"] >= line["size"] * .10)
+
     # Single italic identifiers are mathematical candidates; italic prose is not.
     for i, g in enumerate(gs):
         if not (g["flags"] & 2) or not g["text"].isalpha():
             continue
         left = i == 0 or g["bbox"][0] - gs[i - 1]["bbox"][2] > g["size"] * .12
         right = i == len(gs) - 1 or gs[i + 1]["bbox"][0] - g["bbox"][2] > g["size"] * .12
-        if left and right:
+        subscript = i + 1 < len(gs) and is_lowered_letter(gs[i + 1])
+        if left and (right or subscript):
             marked.add(i)
     # TeX emits operators such as "min" in a roman font. Mark their baseline
     # letters as one mathematical sequence while leaving ordinary prose alone.
@@ -242,7 +249,15 @@ def math_groups(line):
                     and all(sequence[j + 1][1]["bbox"][0] - sequence[j][1]["bbox"][2] < line["size"] * .35
                             for j in range(len(sequence) - 1))):
                 marked.update(i for i, _ in sequence)
-    # Include neighboring punctuation/digits in a formula, without swallowing prose words.
+    # TeX often lowers a roman subscript by only 0.11–0.15em. Follow the
+    # smaller run from a math base, keeping full-size adjacent prose outside.
+    for i in range(1, len(gs)):
+        g, prev = gs[i], gs[i - 1]
+        if (i not in marked and i - 1 in marked and is_lowered_letter(g)
+                and g["bbox"][0] - prev["bbox"][2] <= line["size"] * .15
+                and (MATH_FONT.search(prev["font"]) or prev["text"].isalpha())):
+            marked.add(i)
+    # Extend the math unit over neighboring punctuation and digits.
     changed = True
     while changed:
         changed = False
@@ -293,7 +308,8 @@ def split_paragraphs(lines):
     return groups
 
 
-def make_asset(doc, page_index, group, baseline, placement, assets, job, page_glyphs, diagnostics):
+def make_asset(doc, page_index, group, baseline, placement, assets, job, page_glyphs, diagnostics,
+               drawing_boxes=None):
     bbox = fitz.Rect(rect_union([g["ink_bbox"] for g in group]))
     ink_regions = [fitz.Rect(g["ink_bbox"]) + (-.02, -.02, .02, .02) for g in group]
     bbox.x0 -= .15
@@ -304,16 +320,27 @@ def make_asset(doc, page_index, group, baseline, placement, assets, job, page_gl
     # unrelated text from the adjacent line.
     bbox.y0 -= .03
     bbox.y1 += .03
-    for drawing in doc[page_index].get_drawings():
-        dr = fitz.Rect(drawing["rect"])
+    if drawing_boxes is None:
+        drawing_boxes = [fitz.Rect(d["rect"]) for d in doc[page_index].get_drawings()]
+    for dr in drawing_boxes:
+        if (dr.x1 + .2 < bbox.x0 or dr.x0 - .2 > bbox.x1 or
+                dr.y1 + .2 < bbox.y0 or dr.y0 - .2 > bbox.y1):
+            continue
         padded = dr + (-.2, -.2, .2, .2)
         if not (padded & bbox).is_empty and dr.width < max(bbox.width * 3, 20) and dr.height < max(bbox.height * 1.4, 5):
             bbox |= padded
             ink_regions.append(padded)
     # Reject a clip that contains unrelated source glyphs. A successful crop alone proves nothing.
     identities = {(g["x"], g["y"], g["text"]) for g in group}
-    others = [g for g in page_glyphs if (g["x"], g["y"], g["text"]) not in identities
-              and overlap_fraction(g["ink_bbox"], bbox) >= .02]
+    # Reject distant glyphs before allocating Rects. Keep the same overlap
+    # calculation for every potential contact, including subpixel edges.
+    others = []
+    for g in page_glyphs:
+        x0, y0, x1, y1 = g["ink_bbox"]
+        if x1 < bbox.x0 or x0 > bbox.x1 or y1 < bbox.y0 or y0 > bbox.y1:
+            continue
+        if (g["x"], g["y"], g["text"]) not in identities and overlap_fraction(g["ink_bbox"], bbox) >= .02:
+            others.append(g)
     # A neighboring line can enter a formula's rectangular crop through an empty
     # corner. A union of the formula's ink rectangles isolates that case as vectors.
     # Actual ink intersections still take the conservative preservation path.
@@ -464,8 +491,9 @@ def prepare(source, job, target_language="zh-CN", regular=None, bold=None):
         # bottom rules. Recover each box separately so detector candidates cannot
         # bridge a figure or a second caption between independent tabular objects.
         rule_groups = {}
-        for drawing in page.get_drawings():
-            r = fitz.Rect(drawing["rect"])
+        drawings = page.get_drawings()
+        drawing_boxes = [fitz.Rect(d["rect"]) for d in drawings]
+        for r in drawing_boxes:
             if r.width > page.rect.width * .2 and r.height < .5:
                 rule_groups.setdefault((round(r.x0, 1), round(r.x1, 1)), []).append(r.y0)
         bounded_tables = []
@@ -481,15 +509,15 @@ def prepare(source, job, target_language="zh-CN", regular=None, bold=None):
             table_regions = bounded_tables + [r for r in table_regions
                 if not any(not (fitz.Rect(r) & fitz.Rect(b)).is_empty for b in bounded_tables)]
         figure_regions = []
+        block_lines = {id(b): visual_lines(b) for b in blocks}
         for candidate in blocks:
-            candidate_glyphs = glyphs(candidate)
-            if not candidate_glyphs:
+            if not block_lines[id(candidate)]:
                 continue
             candidate_text = " ".join(plain_text(line["glyphs"])
-                                      for line in visual_lines(candidate)).strip()
+                                      for line in block_lines[id(candidate)]).strip()
             if not re.match(r"^(?:Figure|Fig\.?)\s*\d", candidate_text, re.I):
                 continue
-            caption = fitz.Rect(rect_union([g["bbox"] for g in candidate_glyphs]))
+            caption = fitz.Rect(rect_union([g["bbox"] for g in glyphs(candidate)]))
             related = [fitz.Rect(r) for r in image_regions
                        if r[3] <= caption.y0 + 3 and caption.y0 - r[3] < page.rect.height * .4
                        and min(caption.x1, r[2]) > max(caption.x0, r[0])]
@@ -503,7 +531,7 @@ def prepare(source, job, target_language="zh-CN", regular=None, bold=None):
                 severity="warning", stage="prepare"))
         document["preserved"].extend(dict(page=page_index, bbox=r, reason="image") for r in image_regions)
         document["preserved"].extend(dict(page=page_index, bbox=r, reason="figure") for r in figure_regions)
-        for drawing in page.get_drawings():
+        for drawing in drawings:
             for item in drawing["items"]:
                 if item[0] == "l":
                     a, b = item[1:3]
@@ -531,15 +559,24 @@ def prepare(source, job, target_language="zh-CN", regular=None, bold=None):
             gs = glyphs(block)
             if not gs:
                 continue
-            lines = visual_lines(block)
+            lines = block_lines[id(block)]
             text = " ".join(plain_text(line["glyphs"]) for line in lines)
             bbox = rect_union([g["bbox"] for g in gs])
             rotated = any(abs(l.get("dir", (1, 0))[1]) > .1 for l in block["lines"])
-            any_math = any(math_groups(l) for l in lines)
-            nonmath_text = " ".join(plain_text([g for i, g in enumerate(l["glyphs"]) if i not in {j for group in math_groups(l) for j in group}]) for l in lines)
+            # A line's grouping is stable through paragraph splitting. Computing
+            # it in the per-glyph predicate used to make long lines quadratic.
+            prose = []
+            math_count = 0
+            for line in lines:
+                line["math_groups"] = math_groups(line)
+                indices = {i for group in line["math_groups"] for i in group}
+                math_count += len(indices)
+                prose.append(plain_text([g for i, g in enumerate(line["glyphs"]) if i not in indices]))
+            any_math = math_count > 0
+            nonmath_text = " ".join(prose)
             only_math = any_math and not re.search(r"[A-Za-z\u3400-\u9fff]{2,}", nonmath_text)
             prose_letters = sum(c.isalpha() for c in nonmath_text)
-            math_fraction = sum(len(group) for line in lines for group in math_groups(line)) / max(1, len(gs))
+            math_fraction = math_count / max(1, len(gs))
             display_equation = (any_math and len(lines) <= 3 and ("=" in text or "∈" in text or math_fraction > .60)
                                 and fitz.Rect(bbox).width < page.rect.width * .68
                                 and prose_letters <= 8)
@@ -608,7 +645,7 @@ def prepare(source, job, target_language="zh-CN", regular=None, bold=None):
                 asset_keys_before = set(document["assets"])
                 try:
                     for line in group_lines:
-                        mgroups = math_groups(line)
+                        mgroups = line["math_groups"]
                         indices = {i for group in mgroups for i in group}
                         nonmath = [g for i, g in enumerate(line["glyphs"]) if i not in indices]
                         inline = any(g["text"].isalpha() for g in nonmath)
@@ -621,7 +658,8 @@ def prepare(source, job, target_language="zh-CN", regular=None, bold=None):
                                     run = []
                                 math_gs = [line["glyphs"][j] for j in starts[i]]
                                 aid = make_asset(pdf, page_index, math_gs, line["baseline"], "inline" if inline else "display",
-                                                 document["assets"], job, page_glyphs, document["diagnostics"])
+                                                 document["assets"], job, page_glyphs, document["diagnostics"],
+                                                 drawing_boxes)
                                 token = f"[[M{len(tokens) + 1:04d}]]"
                                 tokens[token] = dict(kind="math", asset=aid)
                                 line_parts.append(token)

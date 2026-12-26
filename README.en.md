@@ -16,7 +16,7 @@ The English source is on the left; the current engine's Chinese output is on the
 - **Source mathematics:** preserves inline glyphs as vectors with baseline metrics, including scripts, accents and fraction bars. Display equations remain fixed; prose on either side is laid out separately to keep punctuation and citations in place.
 - **Selection, search and copy:** physically removes hidden source-page text from formula crops, including legacy-job rebuilds. Generated-font Unicode maps use NFC and UTF-16BE to avoid literal CJK search failures caused by Noto compatibility aliases.
 - **Document-wide checks:** validates source/font/asset identity and tokens; checks bounds, overlap, missing glyphs, formula strokes, preserved regions, glyph counts and bilingual side isolation. Delivery binds the current build and review evidence to their hashes.
-- **Less repeated review:** compact CLI diagnostics and page-specific `inspect --pages`. Review covers all-page overviews and risk-selected detail, with changed-page reports after repairs; `review --full` enables exhaustive high-resolution inspection.
+- **Less repeated review**. Merge flags possible untranslated prose for Chinese targets. Layout checks formula counts before rendering. Review starts with all-page overviews and selected details, reuses verified images within a build and highlights changes against a passed version. Use `review --full` for exhaustive inspection.
 - **Two outputs:** produces `translated.pdf` and side-by-side `bilingual.pdf`. Prose can redistribute space between fixed objects; use `build --layout-mode source` only for an explicit preference for vertical correspondence.
 
 ## Pipeline
@@ -56,7 +56,7 @@ Attach a PDF and ask:
 Use $translate-layout-pdf to translate this PDF into Chinese, preserve its layout, and produce translated and bilingual versions.
 ```
 
-See [SKILL.md](SKILL.md) for the complete operational contract.
+The skill runs `prepare`, translates semantic paragraphs and imports them with `merge`. Then `build JOB --review` typesets, checks both PDFs and prepares the images in `review.inspect_files`. After inspecting them, use `review JOB --status passed --notes "specific observations" --evidence-hash HASH --output OUTPUT_DIR` to record the decision and deliver. Reconstruct the source separately only to diagnose extraction concerns. See [SKILL.md](SKILL.md) for details.
 
 ## Development
 
@@ -69,7 +69,7 @@ python docs/generate_samples.py ./sample-output/readme --assets-dir docs/assets
 
 The `docs/generate_samples.py` command regenerates the README images. Use a fresh work directory. The generator checks the build, formulas and search hits; fonts are selected from the system or supplied with `--font` / `--bold-font`, so screenshots may vary slightly. `tests/run_sample.py` continues to generate the regression fixture.
 
-Tests generate their own synthetic PDFs and do not require third-party papers. The current 54-test suite includes mixed formula/prose lines, overlapping formula fragments, tiny edge-contact tolerance, vector corner masks, column balancing around fixed objects, unchanged source flows, semantic boundaries at display equations, target-language collection-face selection, inline scripts and fractions, display equations, CJK indentation and leading, heading consistency and before-spacing, dense-region spacing fallback, continuation flows, protected tables, review gates, artifact tamper detection, and literal search across CJK font aliases and supplementary Unicode characters.
+Tests generate their own synthetic PDFs and do not require third-party papers. The current 64-test suite includes source prose warnings, review scope after repairs, evidence integrity, citation wrapping, mixed formula/prose lines, overlapping formula fragments, tiny edge-contact tolerance, vector corner masks, column balancing around fixed objects, unchanged source flows, semantic boundaries at display equations, target-language collection-face selection, inline scripts and fractions, display equations, CJK indentation and leading, heading consistency and before-spacing, dense-region spacing fallback, continuation flows, protected tables, review gates, artifact tamper detection, and literal search across CJK font aliases and supplementary Unicode characters.
 
 ## Limitations
 

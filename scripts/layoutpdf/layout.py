@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
@@ -41,6 +41,23 @@ def cjk_orphan_paragraphs(items):
     return orphaned
 
 
+def flow_break(units, count, reserve):
+    """Prefer nearby CJK sentence boundaries and keep symbol groups intact."""
+    end = len(units) - reserve
+    for cut in sorted(range(max(1, count - 3), min(end, count + 3) + 1),
+                      key=lambda pos: abs(pos - count)):
+        unit = units[cut - 1]
+        text = unit.get("text", "")
+        if text.endswith(("，", "。", "；", "：", "？", "！")) and not unit.get("keep_with_next"):
+            return cut
+    while count > 1 and units[count - 1].get("keep_with_next"):
+        count -= 1
+    if units[count - 1].get("keep_with_next"):
+        while count < len(units) and units[count - 1].get("keep_with_next"):
+            count += 1
+    return count
+
+
 class Typesetter:
     def __init__(self, document, preflight=False, layout_mode="balanced"):
         self.doc = document
@@ -56,7 +73,7 @@ class Typesetter:
     def units(self, paragraph):
         if "layout_units" in paragraph:
             return paragraph["layout_units"]
-        key = (paragraph["id"], paragraph["translation"])
+        key = (paragraph["id"], paragraph["translation"], paragraph["bbox"][2] - paragraph["bbox"][0])
         if key in self.unit_cache:
             return self.unit_cache[key]
         text = paragraph["translation"]
@@ -71,7 +88,17 @@ class Typesetter:
                     units.append(dict(kind="math", asset=entry["asset"], token=tokens[index]))
                 else:
                     uri = entry["text"] if re.match(r"https?://", entry["text"]) else None
-                    units.extend(dict(kind="text", text=t, link_uri=uri) for t in WORDS.findall(entry["text"]))
+                    literal = entry["text"]
+                    # Short numeric citations should not strand a closing
+                    # bracket on the next line. Keep long ranges breakable.
+                    if re.fullmatch(r"\[\d[\d ,;–-]*\]", literal):
+                        style = self.doc["styles"][paragraph["style_id"]]
+                        face = "bold" if style["bold"] else "regular"
+                        width = paragraph["bbox"][2] - paragraph["bbox"][0]
+                        if self.text_width(face, literal, style["size"]) <= width * .5:
+                            units.append(dict(kind="text", text=literal))
+                            continue
+                    units.extend(dict(kind="text", text=t, link_uri=uri) for t in WORDS.findall(literal))
         # Source extraction spaces around a protected formula must not become full CJK gaps.
         clean = []
         for i, u in enumerate(units):
@@ -111,6 +138,15 @@ class Typesetter:
         self.unit_cache[key] = bound
         return bound
 
+    def extend_flow(self, combined, units):
+        """Append a continuation without adding a Latin word space inside CJK prose."""
+        if combined and units:
+            cjk = not self.preflight and self.doc["target_language"].startswith(("zh", "ja"))
+            boundary = combined[-1].get("text", "")[-1:] + units[0].get("text", "")[:1]
+            if not (cjk and (CJK.search(boundary) or any(c in "，。！？；：（）《》、" for c in boundary))):
+                combined.append(dict(kind="text", text=" "))
+        combined.extend(units)
+
     def flow_frames(self):
         """Compose same-page continuations before fitting, without editing Source IR.
 
@@ -137,7 +173,9 @@ class Typesetter:
                             and min(a.x1, b.x1, r["bbox"][2]) > max(a.x0, b.x0, r["bbox"][0])]
                 unchanged = (prev.get("translation") == prev["source"] or p.get("translation") == p["source"])
                 if same and not blockers and not unchanged:
-                    prev["layout_units"] = self.units(prev) + [dict(kind="text", text=" ")] + self.units(p)
+                    combined = list(self.units(prev))
+                    self.extend_flow(combined, self.units(p))
+                    prev["layout_units"] = combined
                     prev["source"] += " " + p["source"]
                     prev["translation"] += " " + p["translation"]
                     prev["bbox"] = list(a | b)
@@ -206,6 +244,23 @@ class Typesetter:
             current.append(u)
             width += u["width"]
         finish()
+
+        # A final inline formula can wrap onto a line by itself. Bring over a
+        # CJK word fragment when it fits, without detaching a label or changing
+        # a display equation. Keep the preceding line readable too.
+        if len(lines) >= 2 and not lines[-1]["display"] and not lines[-2]["display"]:
+            last, prior = lines[-1], lines[-2]
+            if (any(u["kind"] == "math" for u in last["units"]) and
+                    all(u["kind"] == "math" or all(c in CLOSING for c in u["text"]) for u in last["units"])):
+                tail = prior["units"][-2:]
+                if (len(prior["units"]) >= 4 and
+                        all(u["kind"] == "text" and CJK.fullmatch(u["text"]) for u in tail)):
+                    moved = sum(u["width"] for u in tail)
+                    if last["width"] + moved <= box.width + .01:
+                        del prior["units"][-2:]
+                        prior["width"] -= moved
+                        last["units"][:0] = tail
+                        last["width"] += moved
 
         # Fix a one-character CJK final line inside the paragraph instead of
         # shrinking every paragraph that shares the style.  Moving the final
@@ -296,16 +351,17 @@ class Typesetter:
 
         def run_group(group, factor):
             combined = []
+            cjk = not self.preflight and self.doc["target_language"].startswith(("zh", "ja"))
             for p in group:
-                if combined:
-                    combined.append(dict(kind="text", text=" "))
-                combined.extend(self.units(p))
+                self.extend_flow(combined, self.units(p))
             out = []
             for i, p in enumerate(group):
                 # Preserve occupancy across source columns/pages even when the translation is shorter.
                 if i + 1 < len(group) and len(combined) > len(group) - i:
                     weights = [max(1, len(q["source"])) for q in group[i:]]
                     count = max(1, min(len(combined) - (len(group) - i - 1), round(len(combined) * weights[0] / sum(weights))))
+                    if cjk:
+                        count = flow_break(combined, count, len(group) - i - 1)
                     selected, tail = combined[:count], combined[count:]
                 else:
                     selected, tail = combined, []
@@ -465,17 +521,35 @@ class Typesetter:
         # inside independently anchored paragraph boxes.
         regions = (balance_columns(layout_document, placements) if not self.preflight and self.layout_mode == "balanced"
                    and self.doc["target_language"].startswith(("zh", "ja")) else [])
+        # A raster comparison only sees formulas that reached the output.
+        # Account for every source asset before opening or writing either PDF.
+        if not diagnostics:
+            actual = Counter(item["asset"] for item in placements if item["kind"] == "math")
+            actual.update(token["asset"] for p in paragraphs if p["id"] in retained
+                          for token in p["tokens"].values() if token["kind"] == "math")
+            for aid in sorted(set(self.doc["assets"]) | set(actual)):
+                if actual[aid] != 1 or aid not in self.doc["assets"]:
+                    diagnostics.append(issue("layout/formula-coverage", aid, {"occurrences": actual[aid]},
+                                             ["inspect formula bindings and flow boundaries"], stage="layout"))
         # Validate actual geometry, not ink-density proxies.
+        obstacles = defaultdict(list)
+        for region in self.doc["preserved"]:
+            obstacles[region["page"]].append((None, region["bbox"]))
+        for page, pid, box in retained_boxes:
+            obstacles[page].append((pid, box))
         for item in placements:
             bounds = self.doc["pages"][item["page"]]
             r = fitz.Rect(item["bbox"])
             if not fitz.Rect(0, 0, bounds["width"], bounds["height"]).contains(r):
                 diagnostics.append(issue("layout/page-overflow", item["paragraph"], {"bbox": item["bbox"]}, stage="layout"))
-            for preserved in self.doc["preserved"]:
-                if preserved["page"] == item["page"] and overlap_fraction(r, preserved["bbox"]) >= .05:
-                    diagnostics.append(issue("layout/preserved-overlap", item["paragraph"], {"bbox": preserved["bbox"]}, stage="layout"))
-            for page, pid, rect in retained_boxes:
-                if page == item["page"] and overlap_fraction(r, rect) >= .05:
+            for pid, rect in obstacles[item["page"]]:
+                if rect[3] < r.y0 or rect[1] > r.y1 or rect[2] < r.x0 or rect[0] > r.x1:
+                    continue
+                if overlap_fraction(r, rect) < .05:
+                    continue
+                if pid is None:
+                    diagnostics.append(issue("layout/preserved-overlap", item["paragraph"], {"bbox": rect}, stage="layout"))
+                else:
                     diagnostics.append(issue("layout/retained-overlap", item["paragraph"], {"other": pid}, stage="layout"))
         # Sweep only vertically overlapping items on the same page. Scanning
         # every glyph against every later glyph made whole-paper builds slow.
@@ -488,7 +562,8 @@ class Typesetter:
             for item in sorted(page_items, key=lambda item: (item["bbox"][1], item["bbox"][0])):
                 active = [other for other in active if other["bbox"][3] > item["bbox"][1]]
                 for other in active:
-                    if item["paragraph"] == other["paragraph"]:
+                    if (item["paragraph"] == other["paragraph"] or item["bbox"][2] < other["bbox"][0]
+                            or item["bbox"][0] > other["bbox"][2]):
                         continue
                     overlap = fitz.Rect(item["bbox"]) & fitz.Rect(other["bbox"])
                     if overlap.width * overlap.height > .5:

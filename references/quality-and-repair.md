@@ -24,11 +24,13 @@ Do not expand into intentionally empty source tails. Unused height after reasona
 
 ## Review once, then by changes
 
-Inspect all mono 72-DPI contact sheets and the reported bilingual 144-DPI detail pages. The plan selects unsafe parsing, constrained regions and representative typography/math/table pages. Add detail when a sheet exposes a possible defect. All formulas and preserved regions still receive objective raster checks. Use `review --full` when exhaustive inspection is requested or representative pages reveal a systemic defect.
+Use the page map from `prepare` to investigate warnings. Source reconstruction via `build JOB --preflight` is useful for uncertain extraction. Ordinary columns and inline formulas alone do not require that extra pass. Resolve unexpected `check_source_prose` warnings before rendering. The compiler checks formula coverage before PDF creation. The artifact checks still compare every formula and preserved region.
 
-Do not inspect full images and four sets of downscaled sheets showing the same pages. After repair use `changed_pages` against passed image hashes. Unchanged pixels need no repeated aesthetic judgment, but review must still bind to current evidence. Revisit neighbors when flow changes might affect continuity.
+Run `build JOB --review`. Inspect `review.inspect_files` under the build directory. The first list contains all translated pages in overview sheets and selected 144-DPI bilingual details. These cover the first page, dense inline math, tight spacing and representative structures. Unsafe retained prose, crop masks, constrained regions and isolated inline math lines always trigger detail selection. Inspect additional pages when needed. Use `review JOB --full` for exhaustive inspection on request or when a defect appears systemic.
 
-Check coherent paragraphs, inline formula baselines, heading hierarchy and attachment to following text, legible captions, and whitespace spent on useful leading rather than mid-sentence holes. Inspect crop-mask warnings at detail scale and disclose retained prose. Record concrete observations; do not claim exhaustive high-resolution inspection from a sample.
+Check paragraph continuity, inline formula baselines and scripts, heading hierarchy and attachment, caption legibility and whitespace. Inspect crop masks closely and report retained prose. Record concrete observations. State the actual scope of inspection.
+
+Calling `review JOB` again in the same mode reuses intact images after checking hashes. After a repair, the plan can narrow the list only with a passed review for the same engine and sealed source structure. It compares translations, placements, overview pixels and selected detail images. Inspect changed views and continuity at affected boundaries. With no comparable review, inspect the complete first-pass list again. Each build still needs its own decision bound to its current evidence hash. Never reuse another build's approval.
 
 ## Repair boundary
 

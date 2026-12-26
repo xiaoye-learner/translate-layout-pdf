@@ -74,6 +74,8 @@ def check_translation(p, text):
     math_order = lambda s: [t for t in TOKEN.findall(s) if t.startswith("[[M")]
     if math_order(text) != math_order(p["source"]):
         out.append(issue("translation/math-order", p["id"], {}, ["restore formula order"]))
+    elif expected == actual and TOKEN.findall(text) != TOKEN.findall(p["source"]):
+        out.append(issue("translation/token-order", p["id"], {}, ["restore protected tokens in source order"]))
     if "\n" in text or "\r" in text:
         out.append(issue("translation/paragraph-boundary", p["id"], {},
                          ["submit one semantic paragraph without manual line breaks"]))

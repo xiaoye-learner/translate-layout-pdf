@@ -4,15 +4,17 @@ import json
 import os
 import shutil
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 
 import pymupdf as fitz
 from PIL import Image, ImageChops
 
-from .contracts import Failure, check_translation, digest, engine_digest, issue, object_digest, read, require, seal, validate, write
+from .contracts import Failure, check_translation, digest, engine_digest, issue, read, require, seal, validate, write
 from .fonts import register_document_font, normalize_generated_font_unicode
 from .layout import Typesetter
-from .inspection import review_plan
+from .inspection import prose_flags
+from .evidence import record_decision, render_evidence, verify_decision
 from .selection import materialize_clip, glyph_count, audit_selection, audit_dual_selection
 
 
@@ -39,7 +41,8 @@ def merge(job, batch):
     for pid, text in values.items():
         by_id[pid]["translation"] = text.strip()
     write(job / "document.json", doc)
-    return {"merged": len(values), "remaining": sum(p["translation"] is None for p in doc["paragraphs"])}
+    return {"merged": len(values), "remaining": sum(p["translation"] is None for p in doc["paragraphs"]),
+            "check_source_prose": [pid for pid in prose_flags(doc) if pid in values]}
 
 
 def correct(job, patch):
@@ -90,10 +93,10 @@ def correct(job, patch):
     return {"corrected": len(changes)}
 
 
-def raster(page, bbox, size=None):
-    pix = page.get_pixmap(matrix=fitz.Matrix(3, 3), clip=fitz.Rect(bbox), colorspace=fitz.csGRAY, alpha=False, annots=False)
-    im = Image.frombytes("L", (pix.width, pix.height), pix.samples)
-    return im.resize(size, Image.Resampling.BILINEAR) if size else im
+def raster(display, bbox):
+    pix = display.get_pixmap(matrix=fitz.Matrix(3, 3), clip=fitz.Rect(bbox),
+                             colorspace=fitz.csGRAY, alpha=False)
+    return Image.frombytes("L", (pix.width, pix.height), pix.samples)
 
 
 def difference(a, b):
@@ -239,6 +242,17 @@ def build(job, preflight=False, layout_mode="balanced"):
             selection_checks.append(dict(page=i+1,**check))
             errors.extend(diagnostics)
         formula_checks = []
+        # Cache display lists only while comparing the two immutable PDFs.
+        # Each crop still renders at its exact subpixel origin and resolution.
+        @lru_cache(maxsize=4)
+        def displays(index):
+            return (source[index].get_displaylist(annots=False),
+                    mono[index].get_displaylist(annots=False))
+
+        def source_difference(index, box):
+            original, output = displays(index)
+            return difference(raster(original, box), raster(output, box))
+
         for item in plan["placements"]:
             if item["kind"] == "math":
                 asset = assets[item["asset"]]
@@ -248,28 +262,30 @@ def build(job, preflight=False, layout_mode="balanced"):
                     bounds = mono[item["page"]].rect
                     refpage = reference.new_page(width=bounds.width, height=bounds.height)
                     refpage.show_pdf_page(fitz.Rect(item["bbox"]), asset, 0, keep_proportion=False)
-                    diff = difference(raster(refpage, item["bbox"]), raster(mono[item["page"]], item["bbox"]))
+                    diff = difference(raster(refpage.get_displaylist(annots=False), item["bbox"]),
+                                      raster(displays(item["page"])[1], item["bbox"]))
                 formula_checks.append(dict(asset=item["asset"], page=item["page"] + 1, bbox=item["bbox"], difference=diff))
                 if diff > .08:
                     errors.append(issue("formula/render-mismatch", item["asset"], {"difference": diff, "bbox": item["bbox"]},
                                         ["inspect the formula source and target crops"], stage="artifact"))
         for aid in sorted(retained_assets):
             a = doc["assets"][aid]
-            diff = difference(raster(source[a["page"]], a["bbox"]), raster(mono[a["page"]], a["bbox"]))
+            diff = source_difference(a["page"], a["bbox"])
             formula_checks.append(dict(asset=aid, page=a["page"] + 1, bbox=a["bbox"], difference=diff))
             if diff > .08:
                 errors.append(issue("formula/render-mismatch", aid, {"difference": diff}, stage="artifact"))
         for r in doc["preserved"]:
-            diff = difference(raster(source[r["page"]], r["bbox"]), raster(mono[r["page"]], r["bbox"]))
+            diff = source_difference(r["page"], r["bbox"])
             if diff > .02:
                 errors.append(issue("artifact/preserved-changed", r, {"difference": diff}, stage="artifact"))
         for p in doc["paragraphs"]:
             if p["id"] not in retained:
                 continue
             for rect in p["erase"]:
-                diff = difference(raster(source[p["page"]], rect), raster(mono[p["page"]], rect))
+                diff = source_difference(p["page"], rect)
                 if diff > .02:
                     errors.append(issue("artifact/retained-changed", p["id"], {"difference": diff}, stage="artifact"))
+        displays.cache_clear()
         dual_path = build_dir / "bilingual.pdf"
         compose_dual(source, mono, dual_path)
         with fitz.open(dual_path) as dual:
@@ -282,6 +298,7 @@ def build(job, preflight=False, layout_mode="balanced"):
                        engine_sha256=engine_digest(), snapshot_sha256=digest(build_dir / "document.json"),
                        layout_sha256=digest(build_dir / "layout.json"), preflight=preflight,
                        ok=not any(d["severity"] == "error" for d in errors), diagnostics=errors,
+                       check_source_prose=[] if preflight else prose_flags(doc),
                        formulas=formula_checks, page_count=len(mono), visual_review="pending",
                        selection_checks=selection_checks,
                        clipped_asset_glyphs_removed=sum(r["before"]-r["after"] for r in asset_selection.values()),
@@ -302,7 +319,8 @@ def build(job, preflight=False, layout_mode="balanced"):
         for asset in assets.values():
             asset.close()
         source.close()
-        mono.close()
+        if not mono.is_closed:
+            mono.close()
 
 
 def current(job):
@@ -329,78 +347,8 @@ def review(job, status=None, notes=None, evidence_hash=None, full=False):
     build_dir, receipt = current(job)
     require(receipt["diagnostics"])
     if status:
-        evidence = read(build_dir / "evidence.json")
-        if evidence_hash != object_digest(evidence) or not notes or not notes.strip():
-            raise Failure([issue("review/evidence-required", "review", {}, ["inspect current evidence and supply its hash and specific notes"])])
-        for file, expected in evidence["images"].items():
-            if digest(build_dir / file) != expected:
-                raise Failure([issue("review/evidence-changed", file, {})])
-        record = dict(status=status, notes=notes, artifact_hashes=receipt["artifacts"], evidence_sha256=evidence_hash,
-                      pages=list(range(1, receipt["page_count"] + 1)))
-        write(build_dir / "review.json", record)
-        return record
-    images = {}
-    document = read(build_dir / "document.json")
-    plan = read(build_dir / "layout.json")
-    details = review_plan(document, plan)
-    detailed_pages = set(range(1, receipt["page_count"]+1)) if full else {r["page"] for r in details}
-    # Reuse *pixel-identical* visual evidence only when the prior review passed.
-    # Engine or layout hashes alone cannot prove that rendered pages are equal.
-    prior = {}
-    for prior_dir in sorted(Path(job).glob("build-*"), key=lambda p: p.stat().st_mtime, reverse=True):
-        if prior_dir == build_dir or not (prior_dir / "review.json").exists():
-            continue
-        record = read(prior_dir / "review.json")
-        if record.get("status") != "passed" or not (prior_dir / "evidence.json").exists():
-            continue
-        evidence = read(prior_dir / "evidence.json")
-        if record.get("evidence_sha256") != object_digest(evidence):
-            continue
-        prior = evidence.get("images", {})
-        break
-    changed_pages = set()
-    for kind, item in receipt["artifacts"].items():
-        pdf = fitz.open(build_dir / item["file"])
-        for dpi in (72, 144):
-            # Mono contact sheets give the complete reading sequence. Detailed
-            # bilingual pages cover source alignment and translated typography
-            # together, avoiding four downscaled copies of every sheet.
-            if dpi == 144 and kind == "mono" and not full:
-                continue
-            thumbs = []
-            for i, page in enumerate(pdf):
-                if dpi == 144 and i+1 not in detailed_pages:
-                    continue
-                path = build_dir / f"{kind}-{dpi}-p{i + 1:04d}.png"
-                pix = page.get_pixmap(dpi=dpi, alpha=False)
-                pix.save(path)
-                images[path.name] = digest(path)
-                if kind == "mono" and dpi == 72 and prior.get(path.name) != images[path.name]:
-                    changed_pages.add(i+1)
-                    detailed_pages.add(i+1) if prior else None
-                image = Image.open(path).convert("RGB")
-                image.thumbnail((480, 640))
-                thumbs.append(image)
-            # Bounded sheets retain useful size on long documents.
-            if not full and (kind != "mono" or dpi != 72):
-                continue
-            for start in range(0, len(thumbs), 6):
-                chunk = thumbs[start:start + 6]
-                sheet = Image.new("RGB", (960, 660 * ((len(chunk) + 1) // 2)), "#dddddd")
-                for j, im in enumerate(chunk):
-                    sheet.paste(im, ((j % 2) * 480, (j // 2) * 660))
-                path = build_dir / f"{kind}-{dpi}-sheet-{start // 6 + 1}.png"
-                sheet.save(path)
-                images[path.name] = digest(path)
-        pdf.close()
-    evidence = dict(artifacts=receipt["artifacts"], images=images, pages=receipt["page_count"], status="pending",
-                    detail_plan=details, detail_pages=sorted(detailed_pages), changed_pages=sorted(changed_pages),
-                    mode="full" if full else "focused")
-    write(build_dir / "evidence.json", evidence)
-    return dict(directory=str(build_dir), evidence_sha256=object_digest(evidence), visual_review="pending",
-                contact_sheets=[name for name in images if "sheet" in name],
-                detail_pages=sorted(detailed_pages), changed_pages=sorted(changed_pages),
-                detail_plan=details, rendered_images=len(images))
+        return record_decision(build_dir, receipt, status, notes, evidence_hash)
+    return render_evidence(build_dir, receipt, full)
 
 
 def deliver(job, output):
@@ -409,8 +357,7 @@ def deliver(job, output):
     if not receipt["ok"] or receipt["preflight"]:
         raise Failure([issue("delivery/not-accepted", str(build_dir), {}, ["resolve diagnostics and build the translation"])])
     record = read(build_dir / "review.json") if (build_dir / "review.json").exists() else {}
-    if record.get("status") != "passed" or record.get("artifact_hashes") != receipt["artifacts"]:
-        raise Failure([issue("delivery/review-required", str(build_dir), {}, ["inspect and record current visual review"])])
+    verify_decision(build_dir, receipt, record)
     output = Path(output).resolve()
     if output.exists():
         raise Failure([issue("delivery/exists", str(output), {}, ["choose a new versioned output directory"])])

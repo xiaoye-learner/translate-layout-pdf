@@ -31,7 +31,8 @@ def materialize_clip(page, verify=True):
 
 
 def audit_selection(page, expected_glyphs, subject):
-    actual = glyph_count(page)
+    spans = page.get_texttrace()
+    actual = sum(len(span["chars"]) for span in spans)
     diagnostics = []
     if actual != expected_glyphs:
         diagnostics.append(issue("selection/glyph-count", subject,
@@ -39,10 +40,10 @@ def audit_selection(page, expected_glyphs, subject):
             ["physically trim formula assets before insertion; inspect hidden text operators"],stage="artifact"))
     bounds = page.rect + (-1,-1,1,1)
     outside = 0
-    for span in page.get_texttrace():
+    for span in spans:
         for char in span["chars"]:
-            box = fitz.Rect(char[3])
-            if not bounds.contains((box.tl+box.br)/2):
+            x0, y0, x1, y1 = char[3]
+            if not bounds.contains(((x0+x1)/2, (y0+y1)/2)):
                 outside += 1
     if outside:
         diagnostics.append(issue("selection/off-page", subject,dict(glyphs=outside),
@@ -54,10 +55,11 @@ def audit_dual_selection(page, left, right):
     """No source glyph can leak into the translated half or vice versa."""
     expected_left,expected_right=glyph_count(left),glyph_count(right)
     counts=Counter()
+    divider = left.rect.width
     for span in page.get_texttrace():
         for char in span["chars"]:
-            r=fitz.Rect(char[3])
-            counts["left" if (r.x0+r.x1)/2 < left.rect.width else "right"] += 1
+            rect = char[3]
+            counts["left" if (rect[0]+rect[2])/2 < divider else "right"] += 1
     errors=[]
     if counts["left"] != expected_left or counts["right"] != expected_right:
         errors.append(issue("selection/dual-half",dict(page=page.number+1),

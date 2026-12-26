@@ -55,8 +55,8 @@ class ReadabilityTests(unittest.TestCase):
             self.assertEqual(len(frames),1)
             self.assertEqual(frames[0]["members"],[a["id"],b["id"]])
             result=Typesetter(doc).place(frames[0])
-            visible="".join(i["text"] for i in result["placements"] if i["kind"]=="text").replace(" ","")
-            self.assertEqual(visible,(a["translation"]+b["translation"]).replace(" ",""))
+            visible="".join(i["text"] for i in result["placements"] if i["kind"]=="text")
+            self.assertEqual(visible,a["translation"]+b["translation"])
             self.assertEqual(len(Typesetter(doc,layout_mode="source").flow_frames()),2)
             # A fixed display equation prevents semantic material crossing it.
             doc["preserved"].append(dict(page=0,bbox=[40,130,360,135],reason="formula-or-numeric"))
